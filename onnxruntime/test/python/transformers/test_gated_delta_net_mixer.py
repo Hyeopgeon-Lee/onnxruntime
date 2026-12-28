@@ -31,6 +31,21 @@ def _has_cuda() -> bool:
     return _CUDA in onnxruntime.get_available_providers()
 
 
+def _cuda_sm() -> int:
+    """Ten times the compute capability of device 0, for example 120, from the driver."""
+    try:
+        driver = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+    except OSError:
+        return 0
+    device, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    if driver.cuInit(0) != 0 or driver.cuDeviceGet(ctypes.byref(device), 0) != 0:
+        return 0
+    for value, attribute in ((major, 75), (minor, 76)):  # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, _MINOR
+        if driver.cuDeviceGetAttribute(ctypes.byref(value), attribute, device) != 0:
+            return 0
+    return 10 * major.value + minor.value
+
+
 def _round_bf16(x: np.ndarray) -> np.ndarray:
     bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
     bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
@@ -746,6 +761,9 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
                 # The convolution states are copies, and the transitions are those of the composition.
                 want = self._run(self._bf16_session(_build_model(*args, fused=False)), feeds)
+                if _cuda_sm() >= 80:
+                    # The kernel rounds elsewhere than the composition, whose bits a fallback would give.
+                    self.assertFalse(np.array_equal(got["output_f32"], want["output_f32"]))
                 for name in ("present_conv_state_f32", "conv_state_update_f32"):
                     np.testing.assert_array_equal(got[name], want[name], err_msg=name)
                 for b in range(batch):
@@ -775,6 +793,21 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 got = self._run(session, feeds)
                 output, _ = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
                 np.testing.assert_allclose(got["output_f32"], output, rtol=5e-2, atol=5e-2)
+
+    def test_bf16_prompt_with_vanishing_queries_and_keys(self):
+        # SiLU(-32) is about -4e-13, far below the epsilon of the L2 normalization, so the tokens neither read nor write
+        # the state. A sigmoid that stops at 2^-30 would turn these queries and keys into ones of ordinary size.
+        geo, seq_len, capacity, bf16 = _Geometry(2, 4), 40, 8, TensorProto.BFLOAT16
+        args = (geo, 1, seq_len, bf16, capacity, True, "sigmoid", True, True, False)
+        feeds = _make_feeds(geo, 1, seq_len, bf16, capacity, True, True, False, np.random.default_rng(9))
+        feeds["conv_weight_f32"][: 2 * geo.key_width] = 0
+        feeds["conv_bias_f32"][: 2 * geo.key_width] = -32
+        got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+        output, state = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
+        np.testing.assert_allclose(got["output_f32"], output, rtol=0, atol=1e-3)
+        np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=1e-5)
+        keys = got["recurrent_state_update"][0][capacity * geo.hv :][: capacity * geo.key_width]
+        np.testing.assert_allclose(keys, -32 * np.exp(-32.0) * 1e6, rtol=1e-2)
 
     def test_bf16_prompt_with_unaligned_state_updates(self):
         # The prompt kernel stores captured keys 16 bytes at a time; for another address the composition takes over.
