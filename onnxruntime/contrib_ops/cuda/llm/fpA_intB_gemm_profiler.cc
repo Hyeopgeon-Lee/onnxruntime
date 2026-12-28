@@ -294,7 +294,11 @@ float WeightOnlyGroupwiseQuantGemmPluginProfiler::getSelectionTime(int m, int n,
   }
   // n counts the 16-bit elements of one packed weight row (see runTactic).
   const size_t weight_bytes = SafeInt<size_t>(n) * k * sizeof(half);
-  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, mL2CacheBytes, tactic.enableCudaKernel, time);
+  // INT8 weights that do not rotate, for example those of group size 64: back-to-back replays keep a matrix slightly
+  // above L2 mostly resident, which favors CUTLASS over the streaming GEMV.
+  const size_t effective_l2 =
+      (mTensorCoreGemv && mQuantBits == 8 && m <= 8 && mDeviceSm >= 89) ? (mL2CacheBytes * 2) : mL2CacheBytes;
+  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, effective_l2, tactic.enableCudaKernel, time);
 }
 
 std::vector<int> WeightOnlyGroupwiseQuantGemmPluginProfiler::ParseProfileMList(const std::string& value) {
